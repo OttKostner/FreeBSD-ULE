@@ -1,0 +1,293 @@
+--- /mnt/user-data/uploads/sched_ule.c	2026-12-22 15:41:47.437760000 +0000
++++ sched_ule.c	2026-12-23 09:26:58.153287068 +0000
+@@ -31,6 +31,17 @@
+  * run queues and fine grain locking.  It has superior interactive
+  * performance under load even on uni-processor systems.
+  *
++ * OTT generation 6 (based on releng/15.2):
++ *   - optional, decaying wakeup bonus, earned in proportion to sleep;
++ *   - optional slice cap while the bonus is live;
++ *   - the bonus is applied BEFORE the thread is enqueued and may only improve
++ *     its priority, so the sleep boost of sched_sleep() is never removed;
++ *   - the bonus never moves a thread from the batch to the interactive class;
++ *   - clamp of very long sleeps, which otherwise overflow ts_slptime;
++ *   - sched_slice_min is at least 1 also at boot.
++ * With kern.sched.ule.wakeup_bonus_ticks=0 and wakeup_bonus_slice_cap=0 (the
++ * defaults) only the last two fixes differ from stock behaviour.
++ *
+  * etymology:
+  *   ULE is the last three letters in schedule.  It owes its name to a
+  * generic user created for a scheduling system by Paul Mikesell at
+@@ -94,6 +105,7 @@
+ 	u_int		ts_slptime;	/* Number of ticks we vol. slept */
+ 	u_int		ts_runtime;	/* Number of ticks we were running */
+ 	u_int		ts_ticks;	/* pctcpu window's running tick count */
++	u_int		ts_wakebonus;	/* Unspent bonus, tickincr units. */
+ #ifdef KTR
+ 	char		ts_name[TS_NAME_LEN];
+ #endif
+@@ -233,6 +245,43 @@
+ static int __read_mostly sched_slice = 10;	/* reset during boot. */
+ static int __read_mostly sched_slice_min = 1;	/* reset during boot. */
+ 
++/*
++ * OTT wakeup bonus.  ts_wakebonus is kept in the same fixed-point unit as
++ * ts_runtime and ts_slptime (hz ticks << SCHED_TICK_SHIFT), so that neither
++ * earning nor spending it loses short sleeps to integer truncation.  The slice
++ * cap needs at least one whole stathz tick (tickincr) of unspent bonus, so
++ * that leftover fractions do not cap the slices of CPU-bound threads.
++ *
++ * ticks:      size of a full bonus, in stathz ticks of CPU time (0 = off).
++ * pri:        priority levels granted by a full bonus.
++ * slp_min:    minimum sleep, in hz ticks, that earns anything.
++ * earn_ratio: 0 = every qualifying wakeup refills the bonus completely;
++ *             k > 0 = sleeping for t earns t/k.  A thread that runs a fraction
++ *             f of the time saves up bonus only if f < 1/(1+k); above that the level
++ *             drifts back towards zero.
++ * slice_cap:  cap of the time slice while the bonus is live (0 = off).
++ */
++#define	OTT_BONUS_TICKS_MAX	1000
++#define	OTT_EARN_RATIO_MAX	1000
++static int __read_mostly sched_wakeup_bonus_ticks = 0;
++static int __read_mostly sched_wakeup_bonus_pri = 4;
++static int __read_mostly sched_wakeup_bonus_slp_min = 2;
++static int __read_mostly sched_wakeup_bonus_earn_ratio = 4;
++static int __read_mostly sched_wakeup_bonus_slice_cap = 0;
++
++#define	OTT_ULE_GEN	6
++static char ott_ule_version[] =
++    "ott-ule gen=" __XSTRING(OTT_ULE_GEN) " base=releng/15.2"
++    " wakeup-bonus[boost-before-enqueue,improve-only,class-bounded,"
++    "earn-ratio,slice-cap,same-tick-sync,class-reset]"
++    " fix[slptime-clamp,slice-min]";
++
++SDT_PROVIDER_DECLARE(sched);
++/* thread, priority after the boost, unspent bonus. */
++SDT_PROBE_DEFINE3(sched, , , ott__boost, "struct thread *", "int", "u_int");
++/* thread, clamped sleep in hz ticks, unspent bonus after earning. */
++SDT_PROBE_DEFINE3(sched, , , ott__earn, "struct thread *", "u_int", "u_int");
++
+ static inline void
+ sched_update_hogticks(void)
+ {
+@@ -1668,7 +1717,7 @@
+ 
+ 	realstathz = stathz ? stathz : hz;
+ 	sched_slice = realstathz / SCHED_SLICE_DEFAULT_DIVISOR;
+-	sched_slice_min = sched_slice / SCHED_SLICE_MIN_DIVISOR;
++	sched_slice_min = imax(1, sched_slice / SCHED_SLICE_MIN_DIVISOR);
+ 	sched_update_hogticks();
+ 
+ 	/*
+@@ -1811,6 +1860,29 @@
+ 		    pri, PRI_MIN_BATCH, PRI_MAX_BATCH, PRI_MIN_BATCH,
+ 		    len, run, run_unshifted, cpu_pri_off, nice, nice_pri_off));
+ 	}
++
++	/*
++	 * OTT: apply the unspent wakeup bonus.  It only reorders threads inside
++	 * their class: a batch thread must not leave the batch range, because
++	 * that would move it from the calendar queue to the FIFO queues, ahead
++	 * of every other batch thread.
++	 */
++	{
++		const int ticks_full = sched_wakeup_bonus_ticks;
++		const u_int left = td_get_sched(td)->ts_wakebonus;
++
++		if (ticks_full > 0 && left > 0) {
++			const u_int full = (u_int)ticks_full * tickincr;
++			const u_int floor = pri >= PRI_MIN_BATCH ?
++			    PRI_MIN_BATCH : PRI_MIN_INTERACT;
++			const u_int levels = imax(sched_wakeup_bonus_pri, 0);
++			uint64_t bonus;
++
++			bonus = ((uint64_t)levels * MIN(left, full) +
++			    full / 2) / full;
++			pri -= (u_int)MIN(bonus, (uint64_t)(pri - floor));
++		}
++	}
+ 	sched_user_prio(td, pri);
+ 
+ 	return;
+@@ -1898,6 +1970,7 @@
+ 	ts0->ts_ltick = ts0->ts_ftick;
+ 	ts0->ts_slice = 0;
+ 	ts0->ts_cpu = curcpu;	/* set valid CPU number */
++	ts0->ts_wakebonus = 0;
+ }
+ 
+ /*
+@@ -2505,9 +2578,11 @@
+ {
+ 	struct td_sched *ts;
+ 	int slptick;
++	bool boost;
+ 
+ 	THREAD_LOCK_ASSERT(td, MA_OWNED);
+ 	ts = td_get_sched(td);
++	boost = false;
+ 
+ 	/*
+ 	 * If we slept for more than a tick update our interactivity and
+@@ -2516,9 +2591,35 @@
+ 	slptick = td->td_slptick;
+ 	td->td_slptick = 0;
+ 	if (slptick && slptick != ticks) {
+-		ts->ts_slptime += (ticks - slptick) << SCHED_TICK_SHIFT;
++		const int ticks_full = sched_wakeup_bonus_ticks;
++		u_int slept;
++
++		/*
++		 * OTT: anything above twice SCHED_SLP_RUN_MAX already saturates
++		 * sched_interact_update().  Clamping keeps the shift below from
++		 * overflowing (after about 70 minutes with hz=1000).
++		 */
++		slept = MIN((u_int)ticks - (u_int)slptick, 10 * (u_int)hz + 1);
++		ts->ts_slptime += slept << SCHED_TICK_SHIFT;
+ 		sched_interact_update(td);
+ 		sched_pctcpu_update(ts, 0);
++
++		if (ticks_full > 0 &&
++		    PRI_BASE(td->td_pri_class) == PRI_TIMESHARE) {
++			if (slept >= (u_int)sched_wakeup_bonus_slp_min) {
++				const u_int full = (u_int)ticks_full * tickincr;
++				const int k = sched_wakeup_bonus_earn_ratio;
++
++				if (k == 0)
++					ts->ts_wakebonus = full;
++				else
++					ts->ts_wakebonus = MIN(full,
++					    ts->ts_wakebonus +
++					    (slept << SCHED_TICK_SHIFT) / k);
++				SDT_PROBE3(sched, , , ott__earn, td, slept,
++				    ts->ts_wakebonus);
++			}
++		}
+ 	}
+ 
+ 	/*
+@@ -2533,6 +2634,27 @@
+ 	 * Reset the slice value since we slept and advanced the round-robin.
+ 	 */
+ 	ts->ts_slice = 0;
++
++	/*
++	 * OTT: sched_add() recomputes td_user_pri only, while queue placement
++	 * and preemption use td_priority.  Raise td_priority now, while the
++	 * thread is not on a run queue yet.  Never lower it: it may carry the
++	 * boost from sched_sleep() or a lent priority.  td_base_pri is left
++	 * alone.
++	 * This also covers bonus left over from an earlier wakeup, when the
++	 * thread woke again within the same tick.
++	 */
++	boost = sched_wakeup_bonus_ticks > 0 &&
++	    PRI_BASE(td->td_pri_class) == PRI_TIMESHARE &&
++	    ts->ts_wakebonus > 0;
++	if (boost) {
++		sched_priority(td);
++		if (td->td_user_pri < td->td_priority) {
++			sched_thread_priority(td, td->td_user_pri);
++			SDT_PROBE3(sched, , , ott__boost, td, td->td_priority,
++			    ts->ts_wakebonus);
++		}
++	}
+ 	sched_add(td, SRQ_BORING | srqflags);
+ }
+ 
+@@ -2580,6 +2702,7 @@
+ 	child->td_domain.dr_policy = td->td_cpuset->cs_domain;
+ 	ts2->ts_cpu = ts->ts_cpu;
+ 	ts2->ts_flags = 0;
++	ts2->ts_wakebonus = 0;	/* fork is not a wakeup */
+ 	/*
+ 	 * Grab our parents cpu estimation information.
+ 	 */
+@@ -2613,6 +2736,9 @@
+ 	if (td->td_pri_class == class)
+ 		return;
+ 	td->td_pri_class = class;
++	/* OTT: the bonus does not survive leaving the timeshare class. */
++	if (PRI_BASE(class) != PRI_TIMESHARE)
++		td_get_sched(td)->ts_wakebonus = 0;
+ }
+ 
+ /*
+@@ -2704,9 +2830,16 @@
+ static inline u_int
+ td_slice(struct thread *td, struct tdq *tdq)
+ {
++	u_int slice;
++
+ 	if (PRI_BASE(td->td_pri_class) == PRI_ITHD)
+ 		return (sched_slice);
+-	return (tdq_slice(tdq));
++	slice = tdq_slice(tdq);
++	if (sched_wakeup_bonus_slice_cap > 0 && sched_wakeup_bonus_ticks > 0 &&
++	    PRI_BASE(td->td_pri_class) == PRI_TIMESHARE &&
++	    td_get_sched(td)->ts_wakebonus >= (u_int)tickincr)
++		slice = MIN(slice, (u_int)sched_wakeup_bonus_slice_cap);
++	return (slice);
+ }
+ 
+ /*
+@@ -2770,6 +2903,9 @@
+ 		 */
+ 		td_get_sched(td)->ts_runtime += tickincr * cnt;
+ 		sched_interact_update(td);
++		/* OTT: spend the bonus before recomputing the priority. */
++		ts->ts_wakebonus -= MIN(ts->ts_wakebonus,
++		    (u_int)tickincr * cnt);
+ 		sched_priority(td);
+ 	}
+ 
+@@ -3458,9 +3594,50 @@
+ 	return (0);
+ }
+ 
++/*
++ * OTT: range-checked int.  arg1 points to the variable, arg2 is the inclusive
++ * upper bound; negative values are always rejected.
++ */
++static int
++sysctl_kern_sched_ule_bounded(SYSCTL_HANDLER_ARGS)
++{
++	int error, new_val;
++
++	new_val = *(int *)arg1;
++	error = sysctl_handle_int(oidp, &new_val, 0, req);
++	if (error != 0 || req->newptr == NULL)
++		return (error);
++	if (new_val < 0 || new_val > arg2)
++		return (EINVAL);
++	*(int *)arg1 = new_val;
++	return (0);
++}
++
+ SYSCTL_NODE(_kern_sched, OID_AUTO, ule, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+     "ULE Scheduler");
+ 
++SYSCTL_STRING(_kern_sched_ule, OID_AUTO, branch_version, CTLFLAG_RD,
++    ott_ule_version, 0, "OTT patchset generation and features");
++SYSCTL_PROC(_kern_sched_ule, OID_AUTO, wakeup_bonus_ticks,
++    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, &sched_wakeup_bonus_ticks,
++    OTT_BONUS_TICKS_MAX, sysctl_kern_sched_ule_bounded, "I",
++    "Full wakeup bonus in stathz ticks of CPU time, 0 = off");
++SYSCTL_PROC(_kern_sched_ule, OID_AUTO, wakeup_bonus_pri,
++    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, &sched_wakeup_bonus_pri,
++    PRI_TIMESHARE_RANGE - 1, sysctl_kern_sched_ule_bounded, "I",
++    "Priority levels granted by a full wakeup bonus");
++SYSCTL_PROC(_kern_sched_ule, OID_AUTO, wakeup_bonus_slp_min,
++    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, &sched_wakeup_bonus_slp_min,
++    INT_MAX, sysctl_kern_sched_ule_bounded, "I",
++    "Minimum hz ticks asleep that earn a wakeup bonus");
++SYSCTL_PROC(_kern_sched_ule, OID_AUTO, wakeup_bonus_earn_ratio,
++    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, &sched_wakeup_bonus_earn_ratio,
++    OTT_EARN_RATIO_MAX, sysctl_kern_sched_ule_bounded, "I",
++    "0 = full refill per wakeup, k = sleeping t earns t/k");
++SYSCTL_PROC(_kern_sched_ule, OID_AUTO, wakeup_bonus_slice_cap,
++    CTLTYPE_INT | CTLFLAG_RWTUN | CTLFLAG_MPSAFE, &sched_wakeup_bonus_slice_cap,
++    INT_MAX, sysctl_kern_sched_ule_bounded, "I",
++    "Slice cap in stathz ticks while bonus is live, 0 = off");
+ SYSCTL_PROC(_kern_sched_ule, OID_AUTO, quantum,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0,
+     sysctl_kern_quantum, "I",
