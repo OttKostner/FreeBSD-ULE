@@ -1,329 +1,123 @@
-# FreeBSD ULE Scheduler Enhancements
+# FreeBSD ULE Wakeup Bonus
 
-**An experimental enhancement to the FreeBSD ULE scheduler, focused on interactive responsiveness.**
+An experimental modification of the FreeBSD ULE scheduler that targets the responsiveness of interactive workloads.
 
-## Project Goal
+**Status:** generation 6, based on `releng/15.2`. Experimental; its performance has not yet been validated against stock ULE. It is not an implementation of EEVDF.
 
-The goal of this project is to improve the FreeBSD ULE scheduler so that it provides better responsiveness for interactive workloads, particularly desktop environments.
+## Motivation
 
-Modern desktop systems run a mixture of workloads with very different scheduling requirements:
+Desktop systems mix threads with very different needs: applications and window managers that sleep, wake and must run promptly, and background jobs that consume CPU for long periods. ULE already separates these through its interactivity score. This project adds an optional, bounded mechanism on top: a thread that sleeps voluntarily earns a temporary priority advantage, which it loses as it is charged CPU time. ULE's scheduling classes and run-queue structure are unchanged.
 
-- Interactive applications that frequently wake up to process user input and system events.
-- Window managers, desktop shells and graphical services that need predictable response times.
-- Background tasks that perform sustained CPU-intensive work.
-- System services that alternate between short periods of execution and relatively long periods of sleep.
+## Repository layout
 
-The standard ULE scheduler already includes mechanisms for recognizing interactive workloads and adjusting thread priorities accordingly. This project explores an additional mechanism that makes wakeup responsiveness more configurable and adaptive, while preserving ULE's existing scheduling classes and fairness mechanisms.
+| Path | Contents |
+|---|---|
+| `scheduler/sched_ule.c` | Complete modified `sys/kern/sched_ule.c` |
+| `scheduler/ott-ule-gen6-15.2.diff` | The same change as a patch against `releng/15.2` |
 
-The main idea is to reward threads that voluntarily sleep and subsequently wake up, giving them a temporary priority advantage that gradually disappears as they consume CPU time.
+## Building
 
-The implementation is based on the FreeBSD 15.2 ULE scheduler (`releng/15.2`).
+Apply the patch to a `releng/15.2` source tree and build a kernel. Install it under a separate name so that the stock kernel remains available:
 
-## Current Implementation
+```sh
+cd /usr/src
+patch sys/kern/sched_ule.c < /path/to/ott-ule-gen6-15.2.diff
+make -j"$(sysctl -n hw.ncpu)" buildkernel KERNCONF=GENERIC
+make installkernel KERNCONF=GENERIC INSTKERNNAME=ott
+nextboot -k ott
+shutdown -r now
+```
 
-The current development version is **Generation 6**.
+After the reboot, confirm which scheduler is running:
 
-It introduces an optional, configurable wakeup bonus mechanism on top of the original ULE scheduling logic.
+```sh
+sysctl kern.sched.name kern.sched.ule.branch_version
+```
 
-### Wakeup bonus
+Test in a virtual machine first.
 
-A thread can earn a temporary scheduling bonus when it wakes up after sleeping for a sufficiently long period.
+## How it works
 
-The amount of bonus earned depends on the sleep duration and the configured earning ratio. The accumulated bonus is capped at a configurable maximum.
+### Earning
 
-The bonus has two effects:
+On wakeup, a timeshare thread that slept at least `wakeup_bonus_slp_min` hardclock ticks earns `sleep time / wakeup_bonus_earn_ratio` of bonus, up to the CPU time of `wakeup_bonus_ticks` statclock ticks. With a ratio of 0, every qualifying wakeup refills the bonus completely. A newly created thread starts with no bonus, and the bonus is discarded when a thread leaves the timeshare class.
 
-1. It can temporarily improve the thread's scheduling priority.
-2. It can optionally reduce the maximum time slice while the bonus remains active.
+Sleep is measured in `hz` ticks and the cap in `stathz` ticks. For example, with `hz=1000`, `stathz=127`, a cap of 8 ticks (about 63 ms) and a ratio of 4, filling an empty bonus takes about 252 ms of accumulated sleep.
 
-The bonus is consumed according to actual CPU execution time, rather than wall-clock time. Consequently, a thread cannot retain its scheduling advantage indefinitely simply by remaining runnable.
+### Spending
 
-### Priority handling
+The bonus is reduced by the statclock ticks charged to the thread, not by wall-clock time. Statclock accounting is sampled, so this approximates actual CPU time. A thread whose short bursts consistently fall between statclock ticks can be undercharged, a limitation that also applies to ULE's own runtime accounting.
 
-The bonus is applied before the thread is inserted into a run queue.
+If every sleep qualifies and the ratio is *k* > 0, the bonus grows over time only for a thread that runs less than a fraction 1/(1+*k*) of the time (20% for *k* = 4). With *k* = 0 there is no such bound.
 
-The implementation is designed to preserve the existing ULE priority model:
+### Priority
 
-- The bonus can improve a thread's priority, but cannot make its active priority worse.
-- A batch thread remains within the batch priority range.
-- An interactive thread remains within the interactive priority range.
-- The bonus does not move a thread between ULE scheduling classes.
-- Any remaining bonus is discarded when a thread leaves the timeshare scheduling class.
+The priority improvement is proportional to the remaining bonus, rounded to the nearest level, with at most `wakeup_bonus_pri` levels. It never moves a thread out of its interactive or batch range, and at wakeup it never worsens the thread's active priority.
 
-Generation 6 also handles the case where a thread wakes up within the same scheduler tick while still having an unconsumed bonus. This ensures that an existing bonus is not ignored merely because the wakeup occurred within the same tick.
+On wakeup, the active priority is updated before the thread is placed on a run queue. Note that with the default `kern.sched.ule.static_boost`, stock ULE already raises a sleeping batch thread to the best batch priority. The bonus therefore does not change the initial wakeup placement of batch threads. It takes effect once the thread's priority falls back to its user priority, for example on return to user space.
 
-### Time-slice control
+### Time-slice cap
 
-An optional time-slice cap can be applied while a thread has an active wakeup bonus.
+`wakeup_bonus_slice_cap` limits the slice of a timeshare thread that holds at least one statclock tick of bonus. It requires `wakeup_bonus_ticks > 0` but works independently of `wakeup_bonus_pri`.
 
-This allows interactive threads to receive shorter execution intervals under contention, potentially improving responsiveness for other runnable threads.
-
-The cap is independent of the priority bonus and can be enabled or disabled separately.
-
-### Compatibility and safety considerations
-
-The wakeup bonus is disabled by default.
-
-With the bonus disabled and the slice cap set to zero, the intention is to preserve the original ULE scheduling behavior. The implementation also includes safeguards for long sleep intervals and ensures that the minimum scheduler slice does not become zero during initialization.
-
-These changes do not make the implementation completely identical to an unmodified FreeBSD kernel. A clean stock kernel remains necessary as the reference baseline for performance comparisons.
+ULE already shortens slices as load rises. With `stathz=127`, the default slice is 12 ticks, divided by the number of other threads on the CPU's queue when there are two or more, with a floor of 2. A cap of 3 therefore has an effect only when that CPU's load is between 2 and 4 threads. At higher load, ULE's own slice is already 3 ticks or less.
 
 ## Configuration
 
-The implementation introduces the following sysctl variables under:
+All variables are under `kern.sched.ule`. The writable ones can also be set in `/boot/loader.conf`.
 
-`kern.sched.ule`
+| Variable | Default | Range | Meaning |
+|---|---:|---|---|
+| `wakeup_bonus_ticks` | 0 | 0–1000 | Maximum bonus in statclock ticks; 0 disables the mechanism |
+| `wakeup_bonus_pri` | 4 | 0 to timeshare range − 1 | Priority levels granted by a full bonus |
+| `wakeup_bonus_slp_min` | 2 | 0 or more | Minimum sleep, in hardclock ticks, that earns bonus |
+| `wakeup_bonus_earn_ratio` | 4 | 0–1000 | *k*: sleeping for *t* earns *t*/*k*; 0 means full refill |
+| `wakeup_bonus_slice_cap` | 0 | 0 or more | Slice cap in statclock ticks; 0 disables it |
+| `branch_version` | — | read-only | Generation, base branch and feature list |
 
-| Variable | Default | Description |
-|---|---:|---|
-| `wakeup_bonus_ticks` | `0` | Maximum wakeup bonus, expressed in statclock ticks of CPU execution time. |
-| `wakeup_bonus_pri` | `4` | Maximum number of priority levels granted by a full wakeup bonus. |
-| `wakeup_bonus_slp_min` | `2` | Minimum sleep duration, in hardclock ticks, required to earn a bonus. |
-| `wakeup_bonus_earn_ratio` | `4` | Determines how much bonus is earned relative to sleep duration. |
-| `wakeup_bonus_slice_cap` | `0` | Maximum time slice, in statclock ticks, while a bonus is active. Zero disables the cap. |
-| `branch_version` | Read-only | Identifies the current ULE generation and included features. |
-
-### `wakeup_bonus_ticks`
-
-Controls the maximum amount of wakeup bonus a thread can accumulate.
-
-The value is expressed in statclock ticks of CPU execution time.
-
-- `0` disables the wakeup bonus mechanism.
-- A positive value enables bonus accumulation.
-- The maximum accepted value is `1000`.
-
-The bonus is consumed as the thread executes. For example, a thread with an accumulated bonus of 8 ticks will gradually lose that advantage as it receives CPU time.
-
-### `wakeup_bonus_pri`
-
-Defines the maximum priority improvement granted by a fully accumulated bonus.
-
-The default value is `4`.
-
-A larger value allows a stronger temporary priority advantage. The actual improvement is proportional to the remaining bonus, and is limited so that the thread cannot cross its existing interactive or batch priority range.
-
-The maximum accepted value is determined by the available ULE timeshare priority range.
-
-### `wakeup_bonus_slp_min`
-
-Defines the minimum sleep duration required to earn a wakeup bonus.
-
-The value is expressed in hardclock (`hz`) ticks.
-
-The default is `2`.
-
-This threshold prevents extremely short sleep intervals from continuously generating bonus credit.
-
-### `wakeup_bonus_earn_ratio`
-
-Controls the rate at which a thread earns bonus credit.
-
-The default value is `4`.
-
-The interpretation is:
-
-- `0`: Every qualifying wakeup replenishes the bonus to its full configured value.
-- `1`: Sleeping for one tick earns one tick of bonus.
-- `4`: Sleeping for four ticks earns one tick of bonus.
-- `8`: Sleeping for eight ticks earns one tick of bonus.
-
-Accumulation is capped by `wakeup_bonus_ticks`.
-
-A higher ratio makes the mechanism more conservative: a thread must sleep longer to accumulate the same amount of bonus.
-
-The ratio therefore provides a way to balance responsiveness against sustained CPU consumption.
-
-### `wakeup_bonus_slice_cap`
-
-Optionally limits the time slice of a thread while it has an active wakeup bonus.
-
-The value is expressed in statclock ticks.
-
-- `0`: Disabled.
-- `3`: Limits the time slice to 3 statclock ticks while the bonus is active.
-
-For example, the following setting enables a three-tick slice cap:
-
-```sh
-sysctl kern.sched.ule.wakeup_bonus_slice_cap=3
-```
-
-The cap is applied only when the thread has at least one full statclock tick of unconsumed bonus remaining. It does not affect idle or interrupt threads.
-
-The default value is `0`, so the slice cap is disabled unless explicitly configured.
-
-### `branch_version`
-
-A read-only identifier describing the active implementation.
-
-The current Generation 6 implementation reports a version identifying:
-
-- The FreeBSD 15.2 base.
-- Wakeup bonus applied before enqueue.
-- Priority improvement without lowering an existing active priority.
-- Priority-class boundaries.
-- Proportional bonus earning.
-- Optional time-slice cap.
-- Same-tick wakeup synchronization.
-- Bonus reset when leaving the timeshare class.
-- Long-sleep accounting protection.
-- Minimum time-slice protection.
-
-The value can be queried with:
-
-```sh
-sysctl kern.sched.ule.branch_version
-```
-
-## Example Configuration
-
-The following is an experimental configuration, not a recommended universal setting:
+An experimental starting point, not a recommendation:
 
 ```sh
 sysctl kern.sched.ule.wakeup_bonus_ticks=8
-sysctl kern.sched.ule.wakeup_bonus_pri=4
-sysctl kern.sched.ule.wakeup_bonus_slp_min=2
-sysctl kern.sched.ule.wakeup_bonus_earn_ratio=4
 sysctl kern.sched.ule.wakeup_bonus_slice_cap=3
 ```
 
-These values enable a bounded wakeup bonus, require at least two hardclock ticks of sleep, and limit the time slice while the bonus remains active.
+## Differences from stock ULE at default settings
 
-Actual results depend on CPU topology, system load, clock frequency, workload characteristics and other scheduler parameters.
+With `wakeup_bonus_ticks=0`, the bonus and the slice cap are inactive. Two fixes remain in effect:
 
-The defaults are intentionally conservative:
+- **Long sleeps:** the accounted sleep time is clamped, preventing an integer overflow after roughly 70 minutes of sleep at `hz=1000`.
+- **Minimum slice:** `sched_slice_min` is kept at 1 or more during boot-time initialization.
 
-```text
-kern.sched.ule.wakeup_bonus_ticks=0
-kern.sched.ule.wakeup_bonus_pri=4
-kern.sched.ule.wakeup_bonus_slp_min=2
-kern.sched.ule.wakeup_bonus_earn_ratio=4
-kern.sched.ule.wakeup_bonus_slice_cap=0
-```
+The patch also adds a field to the per-thread scheduler data, new sysctls and two DTrace probes. Use an unmodified 15.2 kernel as the performance baseline.
 
-## Benchmarking
+## Observability
 
-The project includes a small Rust-based userspace benchmark, `sched-bench`.
-
-Its purpose is to compare scheduler behavior under a controlled mixture of interactive and CPU-intensive workloads.
-
-It creates two types of threads:
-
-**Interactive threads**
-
-- Sleep for a configurable period.
-- Wake up and execute a short simulated event-handling workload.
-- Measure the difference between the requested and actual wakeup time.
-
-**Batch threads**
-
-- Continuously execute CPU-intensive work.
-- Count completed iterations.
-- Provide an indication of how evenly CPU time is distributed among competing threads.
-
-The benchmark reports interactive wakeup overshoot percentiles:
-
-- p50
-- p90
-- p99
-- p99.9
-- Maximum
-
-It also reports batch workload statistics, including the coefficient of variation (CV) of completed iterations.
-
-A lower wakeup latency is desirable, but it must not come at the cost of unacceptable batch starvation or reduced overall throughput.
-
-### Example
+Two SDT probes show whether the mechanism is active under a given workload:
 
 ```sh
-sched-bench \
-    --label baseline \
-    --batch 48 \
-    --interactive 8 \
-    --duration-secs 60 \
-    --period-ms 10 \
-    --warmup-secs 3 \
-    --out-csv results.csv
+dtrace -n 'sched:::ott-earn { @["earn"] = count(); }
+    sched:::ott-boost { @["boost", args[1]] = count(); }'
 ```
 
-The benchmark is intended for comparative testing. Its wakeup measurement includes both timer granularity and scheduler run-queue waiting time; it does not isolate those components.
+`ott-earn` reports the thread, the clamped sleep in `hz` ticks and the resulting bonus. `ott-boost` reports the thread, its new priority and the remaining bonus. The bonus is in internal fixed-point units (`hz` ticks × 1024).
 
-For reliable comparisons:
+## Evaluation
 
-- Use the same workload and benchmark parameters.
-- Keep CPU topology and system configuration unchanged.
-- Repeat each test several times.
-- Compare percentile distributions rather than relying only on averages.
-- Monitor batch fairness and throughput alongside interactive latency.
-- Use a clean stock FreeBSD 15.2 kernel as the reference baseline.
+No results are claimed for this generation yet. Planned method:
 
-The benchmark does not currently pin threads to individual CPUs. CPU affinity and topology-specific experiments can be added when needed.
+- Compare against a clean stock 15.2 kernel on identical hardware and settings.
+- Change one parameter at a time and repeat every run.
+- Separate run-queue waiting time from timer and wakeup overhead.
+- Report latency percentiles (p50 to p99.9 and maximum) together with batch throughput, fairness and context-switch rate.
+- Treat tail latencies measured in virtual machines with caution, and confirm them on physical hardware.
 
-## Mathematical Model
+The userspace benchmark and the mathematical model used during development are not yet published in this repository.
 
-The project also includes a Rust library that models parts of the ULE scheduling algorithms.
+## Future work
 
-It provides deterministic implementations and tests for:
-
-- ULE interactivity score calculation.
-- Interactivity history updates and decay.
-- Priority offset calculations.
-- Load-dependent time-slice calculation.
-- Experimental hysteresis-based classification.
-- EWMA-based short-term interactivity estimation.
-- Thread-specific time-slice experiments.
-
-This model is intended to explore and validate scheduling algorithms before implementing them in kernel code.
-
-It is not a complete simulation of the FreeBSD scheduler. In particular, the current mathematical model does not yet reproduce the complete Generation 6 wakeup-bonus lifecycle.
-
-## Development Status
-
-**Current version: ULE Generation 6**
-
-The project is experimental and is being developed incrementally.
-
-The current implementation focuses on improving interactive wakeup behavior without replacing ULE's existing scheduling architecture.
-
-The next development steps include:
-
-1. Validate Generation 6 under different workloads and system loads.
-2. Compare results against an unmodified FreeBSD 15.2 kernel.
-3. Evaluate the effect of wakeup bonus parameters on interactive latency.
-4. Measure batch CPU distribution, throughput and context-switch overhead.
-5. Investigate priority propagation and bonus-decay behavior under real workloads.
-6. Explore further improvements to CPU placement and scheduling fairness only after the current changes have been validated.
-
-Testing is performed in virtual machines before moving to physical hardware. Virtualization can introduce substantial timing noise, so physical-system measurements are also important.
-
-## Design Principles
-
-The project follows several principles:
-
-- **Preserve ULE:** Improve existing mechanisms rather than replace the scheduler wholesale.
-- **Incremental development:** Make small, independently testable changes.
-- **Measurable results:** Evaluate changes using repeatable benchmarks.
-- **Interactive responsiveness:** Prioritize the latency of tasks that frequently sleep and wake up.
-- **Fairness:** Avoid improving interactive latency by allowing sustained CPU consumers to starve.
-- **Configurability:** Keep experimental mechanisms independently tunable through sysctl.
-- **Conservative defaults:** New mechanisms should remain disabled unless explicitly enabled.
-
-## Scope and Future Research
-
-The current wakeup-bonus mechanism is a priority and time-slice enhancement layered on top of ULE. It is not an implementation of EEVDF.
-
-Future research may explore:
-
-- More advanced interactive workload classification.
-- Improved handling of short-term versus long-term CPU usage.
-- CPU topology and SMT-aware placement decisions.
-- Migration costs and cache affinity.
-- More precise fairness measurements under mixed workloads.
-- EEVDF-inspired scheduling concepts, where appropriate.
-
-Any such changes will be evaluated independently to avoid introducing unnecessary complexity before the current implementation has been validated.
+Validation of generation 6 comes first. Later, separate steps may cover CPU placement and SMT awareness, migration cost, fairness measurement and staged EEVDF concepts.
 
 ## License
 
-The scheduler implementation is derived from the FreeBSD ULE scheduler and retains its applicable source-file licensing and copyright notices.
+`sched_ule.c` is derived from FreeBSD and keeps its original BSD-2-Clause copyright notice. See [LICENSE](LICENSE) for the license of this project's additions.
