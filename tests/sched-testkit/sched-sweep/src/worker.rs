@@ -54,14 +54,16 @@ fn make_win(a: &WArgs) -> Win {
     }
 }
 
-fn emit(role: &str, id: usize, ops: u64, wake: &Hist, resp: &Hist) {
+fn emit(role: &str, id: usize, ops: u64, lat: &Lat) {
     println!(
-        "RESULT role={} id={} ops={} wake={} resp={}",
+        "RESULT role={} id={} ops={} stalls={} wstalls={} wake={} resp={}",
         role,
         id,
         ops,
-        wake.encode(),
-        resp.encode()
+        lat.stalls,
+        lat.wstalls,
+        lat.wake.encode(),
+        lat.resp.encode()
     );
     let _ = io::stdout().flush();
 }
@@ -87,7 +89,7 @@ pub fn run(a: &WArgs) {
 fn role_ui(a: &WArgs, w: &Win, ips: f64) {
     let mut rng = Rng::new(a.seed);
     let period = Duration::from_micros(16_667);
-    let (mut wake, mut resp) = (Hist::new(), Hist::new());
+    let mut lat = Lat::new();
     sleep_until(w.t0);
     let mut target = w.t0 + Duration::from_micros(rng.range(1.0, 16_667.0) as u64);
     while target < w.end {
@@ -96,9 +98,8 @@ fn role_ui(a: &WArgs, w: &Win, ips: f64) {
         let burst_us = if rng.f64() < 0.05 { 2000.0 } else { rng.range(150.0, 600.0) };
         spin_us(burst_us, ips);
         let done = Instant::now();
-        if woke >= w.from && woke < w.end {
-            wake.add(dur_ns(woke, target));
-            resp.add(dur_ns(done, target).saturating_sub((burst_us * 1000.0) as u64));
+        if target >= w.from {
+            lat.add(dur_ns(woke, target), dur_ns(done, target).saturating_sub((burst_us * 1000.0) as u64));
         }
         target += period;
         let now = Instant::now();
@@ -106,36 +107,34 @@ fn role_ui(a: &WArgs, w: &Win, ips: f64) {
             target += period; // maha jäänud kaadrid visatakse ära (nagu päris UI)
         }
     }
-    emit("ui", a.id, 0, &wake, &resp);
+    emit("ui", a.id, 0, &lat);
 }
 
+// Suletud ahel: järgmine sündmus planeeritakse alles pärast eelmise
+// töötlemist. Nii loetakse üks seisak ÜHE korra, mitte iga selle ajal
+// järjekorda kogunenud sündmuse kohta.
 fn role_kbd(a: &WArgs, w: &Win, ips: f64) {
     let mut rng = Rng::new(a.seed);
-    let (mut wake, mut resp) = (Hist::new(), Hist::new());
+    let mut lat = Lat::new();
     sleep_until(w.t0);
-    let mut arrival = w.t0 + micros(rng.range(0.0, 25_000.0));
-    loop {
-        let gap_ms = rng.exp(25.0).clamp(1.0, 300.0);
-        arrival += micros(gap_ms * 1000.0);
-        if arrival >= w.end {
-            break;
-        }
-        sleep_until(arrival);
+    let mut target = w.t0 + micros(rng.range(0.0, 25_000.0));
+    while target < w.end {
+        sleep_until(target);
         let woke = Instant::now();
         let burst_us = if rng.f64() < 0.02 { 2000.0 } else { rng.range(30.0, 120.0) };
         spin_us(burst_us, ips);
         let done = Instant::now();
-        if woke >= w.from && woke < w.end {
-            wake.add(dur_ns(woke, arrival));
-            resp.add(dur_ns(done, arrival).saturating_sub((burst_us * 1000.0) as u64));
+        if target >= w.from {
+            lat.add(dur_ns(woke, target), dur_ns(done, target).saturating_sub((burst_us * 1000.0) as u64));
         }
+        target = done + micros(rng.exp(25.0).clamp(1.0, 300.0) * 1000.0);
     }
-    emit("kbd", a.id, 0, &wake, &resp);
+    emit("kbd", a.id, 0, &lat);
 }
 
 fn role_pipe(a: &WArgs, w: &Win, ips: f64) {
     let mut rng = Rng::new(a.seed);
-    let (mut wake, mut resp) = (Hist::new(), Hist::new());
+    let mut lat = Lat::new();
     let exe = match env::current_exe() {
         Ok(e) => e,
         Err(_) => return,
@@ -154,14 +153,10 @@ fn role_pipe(a: &WArgs, w: &Win, ips: f64) {
     let mut cout = child.stdout.take().unwrap();
     let mut buf = [0u8; 1];
     sleep_until(w.t0);
-    let mut arrival = w.t0 + micros(rng.range(0.0, 3_000.0));
-    loop {
-        let gap_ms = rng.exp(3.0).clamp(0.5, 15.0);
-        arrival += micros(gap_ms * 1000.0);
-        if arrival >= w.end {
-            break;
-        }
-        sleep_until(arrival);
+    // Suletud ahel (klient ootab vastust): järgmine päring = vastus + paus.
+    let mut target = w.t0 + micros(rng.range(0.0, 3_000.0));
+    while target < w.end {
+        sleep_until(target);
         let woke = Instant::now();
         if cin.write_all(&[0x41]).is_err() || cin.flush().is_err() {
             break;
@@ -170,15 +165,15 @@ fn role_pipe(a: &WArgs, w: &Win, ips: f64) {
             break;
         }
         let done = Instant::now();
-        if woke >= w.from && woke < w.end {
-            wake.add(dur_ns(woke, arrival));
-            resp.add(dur_ns(done, arrival));
+        if target >= w.from {
+            lat.add(dur_ns(woke, target), dur_ns(done, target));
         }
+        target = done + micros(rng.exp(3.0).clamp(0.5, 15.0) * 1000.0);
     }
     drop(cin);
     let _ = child.kill();
     let _ = child.wait();
-    emit("pipe", a.id, 0, &wake, &resp);
+    emit("pipe", a.id, 0, &lat);
 }
 
 fn role_echo(a: &WArgs, ips: f64) {
@@ -198,7 +193,7 @@ fn role_echo(a: &WArgs, ips: f64) {
 }
 
 fn role_phase(a: &WArgs, w: &Win, ips: f64) {
-    let (mut wake, mut resp) = (Hist::new(), Hist::new());
+    let mut lat = Lat::new();
     let unit = (100.0 * ips) as u64;
     let mut ops = 0u64;
     let step = Duration::from_millis(8);
@@ -228,9 +223,8 @@ fn role_phase(a: &WArgs, w: &Win, ips: f64) {
             let woke = Instant::now();
             spin_us(150.0, ips);
             let done = Instant::now();
-            if woke >= w.from && woke < w.end {
-                wake.add(dur_ns(woke, target));
-                resp.add(dur_ns(done, target).saturating_sub(150_000));
+            if target >= w.from && target < w.end {
+                lat.add(dur_ns(woke, target), dur_ns(done, target).saturating_sub(150_000));
             }
             if done >= w.end {
                 break 'outer;
@@ -242,7 +236,7 @@ fn role_phase(a: &WArgs, w: &Win, ips: f64) {
             }
         }
     }
-    emit("phase", a.id, ops, &wake, &resp);
+    emit("phase", a.id, ops, &lat);
 }
 
 fn role_hog(a: &WArgs, w: &Win, ips: f64) {
@@ -259,7 +253,7 @@ fn role_hog(a: &WArgs, w: &Win, ips: f64) {
             ops += 1;
         }
     }
-    emit("hog", a.id, ops, &Hist::new(), &Hist::new());
+    emit("hog", a.id, ops, &Lat::new());
 }
 
 fn role_make(a: &WArgs, w: &Win, ips: f64) {
@@ -281,30 +275,31 @@ fn role_make(a: &WArgs, w: &Win, ips: f64) {
         }
         thread::sleep(micros(rng.range(1000.0, 6000.0)));
     }
-    emit("make", a.id, ops, &Hist::new(), &Hist::new());
+    emit("make", a.id, ops, &Lat::new());
 }
 
 /// Töölise tulemusrea parsimine (orkestraatori pool).
 pub struct WRes {
     pub role: String,
     pub ops: u64,
-    pub wake: Hist,
-    pub resp: Hist,
+    pub lat: Lat,
 }
 
 pub fn parse_result(text: &str) -> Option<WRes> {
     let line = text.lines().find(|l| l.starts_with("RESULT "))?;
     let mut role = String::new();
-    let (mut ops, mut wake, mut resp) = (0u64, Hist::new(), Hist::new());
+    let (mut ops, mut lat) = (0u64, Lat::new());
     for tok in line.split_whitespace().skip(1) {
         let (k, v) = tok.split_once('=')?;
         match k {
             "role" => role = v.to_string(),
             "ops" => ops = v.parse().ok()?,
-            "wake" => wake = Hist::decode(v),
-            "resp" => resp = Hist::decode(v),
+            "stalls" => lat.stalls = v.parse().ok()?,
+            "wstalls" => lat.wstalls = v.parse().ok()?,
+            "wake" => lat.wake = Hist::decode(v),
+            "resp" => lat.resp = Hist::decode(v),
             _ => {}
         }
     }
-    Some(WRes { role, ops, wake, resp })
+    Some(WRes { role, ops, lat })
 }

@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 pub type Mm = BTreeMap<String, f64>;
 
 pub const CLASSES: [&str; 4] = ["ui", "kbd", "pipe", "phase"];
-const FIELDS: [&str; 9] = [
-    "n", "wake_p50", "wake_p99", "wake_p999", "wake_max", "resp_p50", "resp_p99", "resp_p999",
+const FIELDS: [&str; 11] = [
+    "n", "stalls", "wstalls", "wake_p50", "wake_p99", "wake_p999", "wake_max", "resp_p50", "resp_p99", "resp_p999",
     "resp_max",
 ];
 const GLOBALS: [&str; 7] =
@@ -210,6 +210,9 @@ pub struct CfgAgg {
     pub thr: f64,
     pub verdict: Verdict,
     pub violations: Vec<String>,
+    /// (kokku, neist ärkamisel) üle kõigi jooksude, klasside kaupa;
+    /// None, kui andmefailis seisakuveerge pole (vana runs.csv).
+    pub stalls: [Option<(u64, u64)>; 4],
 }
 
 pub struct Analysis {
@@ -236,9 +239,16 @@ pub fn analyze(recs: &[RunRec], w: &Weights, min_thr: f64) -> Option<Analysis> {
             .fold(0.0, f64::max);
         spread.insert(k, s);
     }
-    let base_scores: Vec<f64> =
-        base_runs.iter().filter_map(|r| score(&r.m, &base, w)).map(|s| s.total).collect();
-    let dev = base_scores.iter().map(|s| (s - 100.0).abs()).fold(0.0, f64::max);
+    // Normeerimine: jooksude skooride mediaan baseline'is ei võrdu
+    // automaatselt 100-ga (skoor on arvutatud mõõdikute mediaanide vastu),
+    // seega jagame kõik baseline'i mediaanskooriga läbi.
+    let raw: Vec<Score> = base_runs.iter().filter_map(|r| score(&r.m, &base, w)).collect();
+    let unit = |v: f64| if v.is_finite() && v > 0.0 { v / 100.0 } else { 1.0 };
+    let n_total = unit(median(raw.iter().map(|s| s.total).collect()));
+    let n_lat = unit(median(raw.iter().map(|s| s.lat).collect()));
+    let n_thr = unit(median(raw.iter().map(|s| s.thr).collect()));
+    let norm = |s: Score| Score { total: s.total / n_total, lat: s.lat / n_lat, thr: s.thr / n_thr };
+    let dev = raw.iter().map(|&s| (norm(s).total - 100.0).abs()).fold(0.0, f64::max);
     let band = (1.5 * dev).max(1.5);
 
     let mut order: Vec<String> = Vec::new();
@@ -250,7 +260,8 @@ pub fn analyze(recs: &[RunRec], w: &Weights, min_thr: f64) -> Option<Analysis> {
     let mut cfgs = Vec::new();
     for id in order {
         let runs: Vec<&RunRec> = recs.iter().filter(|r| r.valid && r.id == id).collect();
-        let scores: Vec<Score> = runs.iter().filter_map(|r| score(&r.m, &base, w)).collect();
+        let scores: Vec<Score> =
+            runs.iter().filter_map(|r| score(&r.m, &base, w)).map(norm).collect();
         if scores.is_empty() {
             continue;
         }
@@ -276,11 +287,24 @@ pub fn analyze(recs: &[RunRec], w: &Weights, min_thr: f64) -> Option<Analysis> {
             thr: median(scores.iter().map(|s| s.thr).collect()),
             verdict: if id == "baseline" { Verdict::Noise } else { verdict },
             violations: if id == "baseline" { Vec::new() } else { violations },
+            stalls: stall_sums(&runs),
             med,
             id,
         });
     }
     Some(Analysis { base, spread, band, base_runs: base_runs.len(), cfgs })
+}
+
+fn stall_sums(runs: &[&RunRec]) -> [Option<(u64, u64)>; 4] {
+    let mut out = [None; 4];
+    for (i, c) in CLASSES.iter().enumerate() {
+        let sum = |f: &str| -> Option<u64> {
+            let k = format!("{c}.{f}");
+            runs.iter().map(|r| get(&r.m, &k).map(|x| x as u64)).sum()
+        };
+        out[i] = sum("stalls").zip(sum("wstalls"));
+    }
+    out
 }
 
 fn violations(m: &Mm, b: &Mm, spread: &Mm, min_thr: f64) -> Vec<String> {
@@ -519,6 +543,24 @@ pub fn report(a: &Analysis, defs: &[ParamDef], meta: &str, recs: &[RunRec], w: &
         })
         .collect();
     table(&mut o, &["konfiguratsioon", "ui wake p99", "ui p99.9", "ui max", "pipe p99.9"], &rows);
+
+    o.push_str("## Seisakud üle 100 ms (summa üle jooksude; sulgudes neist juba ärkamisel)\n\n");
+    let rows: Vec<Vec<String>> = all
+        .iter()
+        .map(|c| {
+            let mut r = vec![c.id.clone(), c.n.to_string()];
+            for s in c.stalls {
+                r.push(match s {
+                    Some((t, wk)) if t > 0 => format!("{t} ({wk})"),
+                    Some(_) => "0".into(),
+                    None => "–".into(),
+                });
+            }
+            r
+        })
+        .collect();
+    table(&mut o, &["konfiguratsioon", "jookse", "ui", "kbd", "pipe", "phase"], &rows);
+    o.push_str("Skoor seisakuid eraldi ei arvesta. Sulgudes olev arv = hilines juba protsessi enda ärkamine; ülejäänu tekkis pärast ärkamist (pipe'il: vastuse ootamisel).\n\n");
 
     o.push_str("## Ajajaotuse kvaliteet\n\n");
     let rows: Vec<Vec<String>> = all

@@ -26,7 +26,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use util::{unix_ms, Hist, Rng};
+use util::{unix_ms, Lat, Rng};
 use worker::WArgs;
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -403,7 +403,7 @@ fn run_workload(o: &Opts, plan: &Plan, ips: f64, seed: u64) -> Result<Mm, String
     }
 
     let total_workers = kids.len() + spawn_fail;
-    let mut classes: BTreeMap<String, (Hist, Hist)> = BTreeMap::new();
+    let mut classes: BTreeMap<String, Lat> = BTreeMap::new();
     let mut ops: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut ok = 0usize;
     for k in kids {
@@ -413,9 +413,7 @@ fn run_workload(o: &Opts, plan: &Plan, ips: f64, seed: u64) -> Result<Mm, String
         };
         if let Some(r) = worker::parse_result(&String::from_utf8_lossy(&out.stdout)) {
             ok += 1;
-            let e = classes.entry(r.role.clone()).or_insert_with(|| (Hist::new(), Hist::new()));
-            e.0.merge(&r.wake);
-            e.1.merge(&r.resp);
+            classes.entry(r.role.clone()).or_insert_with(Lat::new).merge(&r.lat);
             ops.entry(r.role).or_default().push(r.ops as f64);
         }
     }
@@ -425,10 +423,12 @@ fn run_workload(o: &Opts, plan: &Plan, ips: f64, seed: u64) -> Result<Mm, String
 
     let mut m = Mm::new();
     for c in CLASSES {
-        let empty = (Hist::new(), Hist::new());
-        let (wake, resp) = classes.get(c).unwrap_or(&empty);
-        m.insert(format!("{c}.n"), resp.n as f64);
-        for (pre, h) in [("wake", wake), ("resp", resp)] {
+        let empty = Lat::new();
+        let l = classes.get(c).unwrap_or(&empty);
+        m.insert(format!("{c}.n"), l.resp.n as f64);
+        m.insert(format!("{c}.stalls"), l.stalls as f64);
+        m.insert(format!("{c}.wstalls"), l.wstalls as f64);
+        for (pre, h) in [("wake", &l.wake), ("resp", &l.resp)] {
             for (suf, p) in [("p50", 0.50), ("p99", 0.99), ("p999", 0.999), ("max", 1.0)] {
                 m.insert(format!("{c}.{pre}_{suf}"), h.pct_us(p));
             }
@@ -488,6 +488,21 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Esimene jooks pärast jõudeolekut on süstemaatiliselt teistsugune
+    /// (CPU sagedus, VM-i ajastaja, vahemälud): tehakse ja visatakse ära.
+    fn burn_in(&mut self, o: &Opts, cfg: &Cfg) {
+        if stopped() {
+            return;
+        }
+        println!("[soojendus] {} (tulemust ei arvestata)", cfg.id);
+        if let Err(e) = self.apply(o.dry, &cfg.assign) {
+            println!(" kernel keeldus: {e}");
+            return;
+        }
+        let _ = run_workload(o, &self.plan, self.ips, o.seed);
+        sleep_until_ms(unix_ms() + o.settle * 1000);
     }
 
     fn run_cfg(&mut self, o: &Opts, round: usize, cfg: &Cfg, label: &str) {
@@ -645,7 +660,7 @@ fn orchestrate(o: Opts) {
     let ncpu = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let plan = Plan::new(ncpu, o.scale, o.load_factor);
     let per_run = plan.budget_ms() / 1000 + o.warmup + o.duration + o.settle + 1;
-    let n_runs = cfgs.len() * o.repeats + if o.no_combo { 0 } else { 3 * o.repeats };
+    let n_runs = 1 + cfgs.len() * o.repeats + if o.no_combo { 0 } else { 3 * o.repeats };
 
     println!("koormus: {}", plan.describe());
     println!("konfiguratsioone: {} (baseline 2x voorus), voore: {}", cfgs.len() - 1, o.repeats);
@@ -717,6 +732,7 @@ fn orchestrate(o: Opts) {
         ips,
         rejected: Vec::new(),
     };
+    s.burn_in(&o, &built.baseline);
     s.rounds(&o, &cfgs, 0, "voor");
 
     if !o.no_combo && !stopped() {
@@ -782,6 +798,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use util::Hist;
 
     fn rec(id: &str, assign: &Assign, p99: f64, thr: f64) -> RunRec {
         let mut m = Mm::new();
@@ -821,6 +838,24 @@ mod tests {
         let back = parse_csv(&text);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].m["thr"], 10.0);
+    }
+
+    #[test]
+    fn baseline_is_exactly_100_and_stalls_are_counted_once() {
+        let a = Assign::new();
+        let recs: Vec<RunRec> = [700.0, 900.0, 1100.0, 2000.0]
+            .iter()
+            .map(|&p| rec("baseline", &a, p, 10.0))
+            .collect();
+        let an = analyze(&recs, &Weights::default(), 0.97).unwrap();
+        assert!((an.cfgs[0].total - 100.0).abs() < 1e-9, "{}", an.cfgs[0].total);
+        assert!(an.cfgs[0].stalls[0].is_none()); // vanad andmed ilma veergudeta
+
+        let mut l = util::Lat::new();
+        l.add(1_000, 2_000);
+        l.add(1_000, 300_000_000);
+        l.add(250_000_000, 260_000_000);
+        assert_eq!((l.stalls, l.wstalls, l.resp.n), (2, 1, 3));
     }
 
     #[test]

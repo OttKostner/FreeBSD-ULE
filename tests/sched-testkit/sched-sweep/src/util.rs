@@ -146,6 +146,41 @@ impl Hist {
     }
 }
 
+/// Seisaku lävi: üle selle loetakse iga juhtum eraldi (täpne arv, mitte
+/// histogrammi ämber).
+pub const STALL_NS: u64 = 100_000_000;
+
+/// Ühe klassi latentsid: ärkamine, reaktsioon ja seisakute arv.
+#[derive(Clone)]
+pub struct Lat {
+    pub wake: Hist,
+    pub resp: Hist,
+    pub stalls: u64,  // reaktsioon > 100 ms
+    pub wstalls: u64, // neist juba ärkamine > 100 ms
+}
+
+impl Lat {
+    pub fn new() -> Self {
+        Lat { wake: Hist::new(), resp: Hist::new(), stalls: 0, wstalls: 0 }
+    }
+    pub fn add(&mut self, wake_ns: u64, resp_ns: u64) {
+        self.wake.add(wake_ns);
+        self.resp.add(resp_ns);
+        if resp_ns > STALL_NS {
+            self.stalls += 1;
+        }
+        if wake_ns > STALL_NS {
+            self.wstalls += 1;
+        }
+    }
+    pub fn merge(&mut self, o: &Lat) {
+        self.wake.merge(&o.wake);
+        self.resp.merge(&o.resp);
+        self.stalls += o.stalls;
+        self.wstalls += o.wstalls;
+    }
+}
+
 // --------------------------------------------------------------- ajad
 
 pub fn unix_ms() -> u64 {

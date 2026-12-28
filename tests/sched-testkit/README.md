@@ -189,3 +189,9 @@ läbilaskevõime (0.20) ja hog-protsesside õiglus (0.10). `100 ± X` usaldusrib
 tuleb baseline'i enda kordustest; selle sisse jääv erinevus pole tõend.
 Kontroll ilma sysctl'e puutumata: `--dry-run` (numbrid ei tähenda midagi).
 
+`pipe` ja `kbd` töötavad suletud ahelas (uus sündmus planeeritakse alles
+pärast eelmise lõppu), esimene jooks on soojendus ja visatakse ära ning
+baseline on täpselt 100. Üle 100 ms seisakud loetakse eraldi tabelisse.
+Enne seda muudatust tehtud jooksude pipe/kbd numbrid EI OLE uutega
+võrreldavad.
+
